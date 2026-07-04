@@ -257,14 +257,41 @@ WARMUP_RATIO  = 0.05
 LOGGING_STEPS = 10
 
 # ── LoRA (bf16 base on Arc, NO quantization) ───────────────────────────────
-# Memory on 24 GB Arc: 3B bf16 LoRA → ~15 GB at bs=8 (gradient checkpointing on)
+# Memory on ~22 GB usable Arc: the per-device batch must scale DOWN as the model
+# grows or the backward pass OOMs. bs=8 fits the 1.5B but the 3B peaks >18 GB and
+# blows past 22 GB — the 3B needs bs=4. lora_batch_for() picks per model and keeps
+# the effective global batch (bs × grad_ac) fixed at 64 in every case.
 LORA_EPOCHS  = 5         # more epochs compensate for partial-param updates
 LORA_LR      = 2e-4
-LORA_BS      = 8         # 24 GB lets us push the per-device batch up from 4 → 8
-LORA_GRAD_AC = 8         # effective global batch = 8×8 = 64  (unchanged)
 LORA_R       = 64        # r=64 is key — lower rank hurts EM on structured tasks
 LORA_ALPHA   = 128       # 2×rank
 LORA_DROPOUT = 0.05
+
+# Effective global batch size = per_device_bs × grad_accum, held constant so the
+# learning-rate schedule is unchanged regardless of which per-device bs fits.
+LORA_GLOBAL_BATCH = 64
+
+
+def lora_batch_for(model_name: str) -> tuple:
+    """
+    Pick (per_device_bs, grad_accum, eval_bs) for LoRA training based on the
+    model's size, so the backward pass fits in ~22 GB of Arc memory.
+
+      ≤1.5B → bs=8   (measured ~9 GB peak; EM 67.84% already achieved)
+       3B   → bs=4   (bs=8 OOMs at ~18 GB peak + 3 GB backward spike)
+      >3B   → bs=2   (safety floor; project ceiling is 3B anyway)
+
+    grad_accum is derived to keep the effective global batch at LORA_GLOBAL_BATCH.
+    """
+    n_billions = _estimate_param_billions(model_name)
+    if n_billions <= 1.5:
+        bs, eval_bs = 8, EVAL_BATCH_SIZE
+    elif n_billions <= 3.0:
+        bs, eval_bs = 4, 8      # smaller eval bs too — 3B fwd pass is heavy
+    else:
+        bs, eval_bs = 2, 4
+    grad_ac = max(1, LORA_GLOBAL_BATCH // bs)
+    return bs, grad_ac, eval_bs
 
 # ── Full FT (bf16, ≤1.5B models only — larger models need ft_type='lora') ──
 FULL_EPOCHS  = 3
@@ -933,11 +960,13 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
             # Required: makes frozen base layers propagate gradients through
             # checkpointed segments back to the LoRA adapters (use_reentrant=False).
             model.enable_input_require_grads()
-            epochs, lr, bs, grad_ac = LORA_EPOCHS, LORA_LR, LORA_BS, LORA_GRAD_AC
+            bs, grad_ac, eval_bs    = lora_batch_for(model_name)
+            epochs, lr              = LORA_EPOCHS, LORA_LR
             optim                   = ADAMW_OPTIM
             use_fp16, use_bf16      = training_precision()
-            eval_bs                 = EVAL_BATCH_SIZE
             lora_r_used             = LORA_R
+            print(f"  LoRA batch   : per_device_bs={bs}, grad_accum={grad_ac} "
+                  f"(effective global batch = {bs * grad_ac}), eval_bs={eval_bs}")
 
         elif ft_type == "full":
             # Adafactor manages its own precision — disable AMP (fp16/bf16=False)
