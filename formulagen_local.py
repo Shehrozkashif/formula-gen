@@ -1148,7 +1148,7 @@ def save_comparison_report(all_results: dict) -> str:
     """Write the comparison table to a plain-text file so results survive
     even if the run is interrupted partway through EXPERIMENTS."""
     report_path = os.path.join(RESULTS_DIR, "comparison_report.txt")
-    with open(report_path, "w") as f:
+    with open(report_path, "w", encoding="utf-8") as f:
         f.write(render_comparison_table(all_results))
     return report_path
 
