@@ -238,8 +238,9 @@ EXPERIMENTS = [
     # ── The 90% push: Qwen2.5-3B (the ≤3B ceiling), bf16 LoRA, no quant ─────
     ("qwen_3b_lora",   "Qwen/Qwen2.5-3B-Instruct",    "lora"),
 
-    # ── Optional extra comparison (uncomment to add) ────────────────────────
-    # ("qwen_1b_full",   "Qwen/Qwen2.5-1.5B-Instruct",  "full"),
+    # ── Full fine-tune comparison, both models (adafactor, bf16, no quant) ──
+    ("qwen_1b_full",   "Qwen/Qwen2.5-1.5B-Instruct",  "full"),
+    ("qwen_3b_full",   "Qwen/Qwen2.5-3B-Instruct",    "full"),
 ]
 
 # ── Data caps ─────────────────────────────────────────────────────────────
@@ -302,14 +303,37 @@ def lora_batch_for(model_name: str) -> tuple:
     grad_ac = max(1, LORA_GLOBAL_BATCH // bs)
     return bs, grad_ac, eval_bs
 
-# ── Full FT (bf16, ≤1.5B models only — larger models need ft_type='lora') ──
+# ── Full FT (bf16, adafactor optimizer, no quantization) ───────────────────
+# adafactor factors the second moment (row/col vectors instead of a full
+# per-weight matrix), so its optimizer-state overhead is small — full FT of
+# the 3B model is feasible on ≥26 GB even without 8-bit weights, just with a
+# smaller per-device batch than the 1.5B model uses.
 FULL_EPOCHS  = 3
 FULL_LR      = 2e-5
-FULL_BS      = 4         # 24 GB Arc fits bs=4 for a 1.5B full-FT model
-FULL_GRAD_AC = 16        # effective global batch = 64
-# Above this size, full FT needs 8-bit weights (bitsandbytes, CUDA-only) which
-# isn't available on Intel XPU — larger models must use ft_type='lora'.
-FULL_MAX_PARAMS_B = 2.0
+FULL_GLOBAL_BATCH  = 64  # effective global batch, held fixed across model sizes
+FULL_MAX_PARAMS_B  = 3.5 # headroom above the 3B ceiling estimate (3.0)
+
+
+def full_batch_for(model_name: str) -> tuple:
+    """
+    Pick (per_device_bs, grad_accum, eval_bs) for full FT based on model size
+    and detected VRAM, mirroring lora_batch_for()'s approach.
+    """
+    n_billions = _estimate_param_billions(model_name)
+    if n_billions <= 1.5:
+        bs, eval_bs = 4, 8      # 24 GB Arc fits bs=4 for a 1.5B full-FT model
+    elif n_billions <= FULL_MAX_PARAMS_B:
+        # 3B full FT: weights + grads + activations, factored optimizer state.
+        # Conservative bs even at 27 GB — full FT has no frozen base to fall
+        # back on, so a spike here OOMs the whole run.
+        bs, eval_bs = (2, 2) if vram_gb >= 26 else (1, 1)
+    else:
+        raise RuntimeError(
+            f"Full FT of a {n_billions:.1f}B model is above the configured "
+            f"FULL_MAX_PARAMS_B={FULL_MAX_PARAMS_B}. Use ft_type='lora' instead."
+        )
+    grad_ac = max(1, FULL_GLOBAL_BATCH // bs)
+    return bs, grad_ac, eval_bs
 
 # ── Inference / Evaluation ────────────────────────────────────────────────
 EVAL_BATCH_SIZE = 16   # 24 GB Arc handles beam-search inference at bs=16 comfortably
@@ -783,16 +807,14 @@ def load_model_lora_noquant(model_name: str):
 def load_model_full_ft(model_name: str):
     """
     Full fine-tuning — all parameters trained, bf16, no quantization.
-    Only intended for models ≤ FULL_MAX_PARAMS_B (larger models don't fit
-    without 8-bit weights, which needs bitsandbytes / CUDA and isn't
-    available on Intel XPU — use ft_type='lora' for those instead).
+    Only intended for models ≤ FULL_MAX_PARAMS_B; the size/VRAM check and
+    per-device batch size live in full_batch_for().
     """
     n_billions = _estimate_param_billions(model_name)
     if n_billions > FULL_MAX_PARAMS_B:
         raise RuntimeError(
-            f"Full FT of a {n_billions:.1f}B model won't fit without 8-bit "
-            "weights (bitsandbytes, CUDA-only, unavailable on Intel XPU). "
-            "Use ft_type='lora' for models this size."
+            f"Full FT of a {n_billions:.1f}B model is above the configured "
+            f"FULL_MAX_PARAMS_B={FULL_MAX_PARAMS_B}. Use ft_type='lora' instead."
         )
     print(f"  Full FT {COMPUTE_DTYPE} — {n_billions:.1f}B params  (no quantization)")
     model = _load_causal_lm(
@@ -981,11 +1003,13 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
             # Adafactor manages its own precision — disable AMP (fp16/bf16=False)
             # so it doesn't conflict with the optimizer's internal scaler.
             model                   = load_model_full_ft(model_name)
-            epochs, lr, bs, grad_ac = FULL_EPOCHS, FULL_LR, FULL_BS, FULL_GRAD_AC
+            bs, grad_ac, eval_bs    = full_batch_for(model_name)
+            epochs, lr              = FULL_EPOCHS, FULL_LR
             optim                   = "adafactor"
             use_fp16, use_bf16      = False, False
-            eval_bs                 = 1
             lora_r_used             = None
+            print(f"  Full FT batch: per_device_bs={bs}, grad_accum={grad_ac} "
+                  f"(effective global batch = {bs * grad_ac}), eval_bs={eval_bs}")
 
         else:
             raise ValueError(f"Unknown ft_type: {ft_type!r}. Choose 'lora' or 'full'.")
@@ -1053,7 +1077,11 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
 # COMPARISON TABLE
 # ═══════════════════════════════════════════════════════════════════════════
 
-def print_comparison_table(all_results: dict) -> None:
+def render_comparison_table(all_results: dict) -> str:
+    import datetime
+    lines = []
+    w = lines.append
+
     MK     = ["exact_match", "syntax_validity", "grounding_score",
                "function_f1", "operator_f1", "cell_ref_f1", "argument_f1"]
     labels = ["EM (norm)",  "Syntax OK", "Grounding",
@@ -1082,32 +1110,47 @@ def print_comparison_table(all_results: dict) -> None:
         max(len(str(header[i])), max(len(str(r[i])) for r in rows)) + 2
         for i in range(len(header))
     ]
-    sep = "+" + "+".join("-" * w for w in col_w) + "+"
-    print(f"\n{'═'*75}\n  FINAL COMPARISON TABLE  (test split)\n{'═'*75}")
-    print(sep)
-    print("|" + "|".join(h.center(w) for h, w in zip(header, col_w)) + "|")
-    print(sep)
+    sep = "+" + "+".join("-" * ww for ww in col_w) + "+"
+    w(f"Generated: {datetime.datetime.now().isoformat(timespec='seconds')}")
+    w(f"\n{'═'*75}\n  COMPARISON TABLE  (test split)\n{'═'*75}")
+    w(sep)
+    w("|" + "|".join(h.center(ww) for h, ww in zip(header, col_w)) + "|")
+    w(sep)
     for row in rows:
-        print("|" + "|".join(str(c).center(w) for c, w in zip(row, col_w)) + "|")
-    print(sep)
+        w("|" + "|".join(str(c).center(ww) for c, ww in zip(row, col_w)) + "|")
+    w(sep)
 
     scored = [(eid, r) for eid, r in all_results.items() if r and "overall" in r]
     if scored:
         best_id, best = max(scored, key=lambda x: x[1]["overall"].get("exact_match", 0))
         em = best["overall"]["exact_match"] * 100
         sv = best["overall"].get("syntax_validity", 0) * 100
-        print(f"\n  Best : {best_id}  |  EM={em:.2f}%  |  Syntax={sv:.2f}%")
-        print(f"\n  [ BEST MODEL — PER LEVEL ]")
+        w(f"\n  Best : {best_id}  |  EM={em:.2f}%  |  Syntax={sv:.2f}%")
+        w(f"\n  [ BEST MODEL — PER LEVEL ]")
         for lvl in ["easy", "medium", "hard"]:
             if lvl in best.get("by_level", {}):
                 lr = best["by_level"][lvl]
-                print(
+                w(
                     f"    {lvl:<8}: EM={lr['exact_match']*100:.2f}%  "
                     f"Func-F1={lr['function_f1']*100:.2f}%  "
                     f"CellRef={lr['cell_ref_f1']*100:.2f}%  "
                     f"n={lr['count']}"
                 )
-    print()
+    w("")
+    return "\n".join(lines)
+
+
+def print_comparison_table(all_results: dict) -> None:
+    print(render_comparison_table(all_results))
+
+
+def save_comparison_report(all_results: dict) -> str:
+    """Write the comparison table to a plain-text file so results survive
+    even if the run is interrupted partway through EXPERIMENTS."""
+    report_path = os.path.join(RESULTS_DIR, "comparison_report.txt")
+    with open(report_path, "w") as f:
+        f.write(render_comparison_table(all_results))
+    return report_path
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MAIN
@@ -1144,5 +1187,8 @@ if __name__ == "__main__":
             device_empty_cache()
             gc.collect()
 
+        # Write after every experiment so results survive an interrupted run.
+        report_path = save_comparison_report(all_results)
+
     print_comparison_table(all_results)
-    print("All experiments finished.")
+    print(f"All experiments finished. Report saved to {report_path}")
