@@ -275,19 +275,28 @@ LORA_GLOBAL_BATCH = 64
 def lora_batch_for(model_name: str) -> tuple:
     """
     Pick (per_device_bs, grad_accum, eval_bs) for LoRA training based on the
-    model's size, so the backward pass fits in ~22 GB of Arc memory.
+    model's size AND the available GPU memory, so the backward pass fits.
 
-      ≤1.5B → bs=8   (measured ~9 GB peak; EM 67.84% already achieved)
-       3B   → bs=4   (bs=8 OOMs at ~18 GB peak + 3 GB backward spike)
-      >3B   → bs=2   (safety floor; project ceiling is 3B anyway)
+    Measured Arc peaks (bf16 LoRA, r=64, grad-checkpointing, 512 ctx):
+      ≤1.5B → bs=8 ≈  9 GB   (EM 67.84% already achieved)
+       3B   → bs=8 ≈ 21 GB   (17.75 GB resident + ~3 GB backward spike)
+       3B   → bs=4 ≈ 12 GB   (steady) — safe on a 22 GB ceiling
+      >3B   → bs=2            (safety floor; project ceiling is 3B anyway)
 
-    grad_accum is derived to keep the effective global batch at LORA_GLOBAL_BATCH.
+    So the 3B only gets bs=8 when there's real headroom (≥26 GB). vram_gb is the
+    detected total; leave a margin because the reported figure and the true
+    backward peak both fluctuate. grad_accum keeps the effective global batch
+    fixed at LORA_GLOBAL_BATCH regardless of which per-device bs is chosen.
     """
     n_billions = _estimate_param_billions(model_name)
     if n_billions <= 1.5:
         bs, eval_bs = 8, EVAL_BATCH_SIZE
     elif n_billions <= 3.0:
-        bs, eval_bs = 4, 8      # smaller eval bs too — 3B fwd pass is heavy
+        # 3B: bs=8 peaks ~21 GB, so require ≥26 GB before using it; else bs=4.
+        if vram_gb >= 26:
+            bs, eval_bs = 8, EVAL_BATCH_SIZE
+        else:
+            bs, eval_bs = 4, 8      # smaller eval bs too — 3B fwd pass is heavy
     else:
         bs, eval_bs = 2, 4
     grad_ac = max(1, LORA_GLOBAL_BATCH // bs)
