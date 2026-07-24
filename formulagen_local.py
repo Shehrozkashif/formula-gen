@@ -1,81 +1,5 @@
-#!/usr/bin/env python3
-# Must be set before torch is imported so the CUDA allocator picks it up.
-# (Harmless / ignored on Intel XPU and CPU backends.)
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-"""
-FormulaGen — Excel Formula Generation  |  Intel AI PC (Arc 140V GPU, 24 GB shared)
-===================================================================================
-LoRA fine-tuning of Qwen2.5 models (1.5B / 3B) for Excel formula generation,
-NO quantization — bf16 base + LoRA adapters.
-
-This version is BACKEND-AGNOSTIC: it auto-detects Intel Arc (XPU) → NVIDIA
-(CUDA) → CPU and uses NO quantization (bitsandbytes is CUDA-only and is not
-needed here — the Arc 140V has 24 GB of shared memory, plenty for fp16/bf16).
-
-SETUP
------
-0. *** Install the Intel XPU build of PyTorch *** (the plain `pip install torch`
-   gives a CPU-only build that CANNOT see the Arc GPU):
-       pip uninstall -y torch
-       pip install torch --index-url https://download.pytorch.org/whl/xpu
-   Verify:  python -c "import torch; print(torch.xpu.is_available())"  → True
-
-1. Install the remaining dependencies (note: NO bitsandbytes — CUDA only):
-       pip install "transformers>=4.52.0" "datasets>=2.18.0" "accelerate>=0.27.0" \
-                   "peft>=0.10.0" "trl>=0.8.6" \
-                   sentencepiece protobuf
-
-2. Place data files in ./data/:
-       data/train.json          (~68 MB)
-       data/valid.json          (~7 MB)
-       data/test.json           (~13 MB)
-
-3. Run:
-       python formulagen_local.py
-
-OUTPUT
-------
-    outputs/<exp_id>/    — model checkpoints
-    results/<exp_id>/    — metrics.json + predictions.jsonl
-
-═══════════════════════════════════════════════════════════════════
-NO QUANTIZATION ON THE INTEL ARC (24 GB)
-═══════════════════════════════════════════════════════════════════
-The Arc 140V exposes ~24 GB of shared memory — there is no reason to
-quantize, and bitsandbytes (4-bit/8-bit) is CUDA-only anyway. Everything
-here runs in bf16 (native on Arc) with NO quantization.
-
-LoRA bf16 memory (base frozen, only tiny adapters train, grad-checkpointing):
-    1.5B → ~3 GB weights + ~6 GB activations(bs=8)  ≈  9 GB   ← easy
-    3B   → ~6 GB weights + ~9 GB activations(bs=8)  ≈ 15 GB   ← fits with headroom
-
-Full FT bf16 memory (weights + grads + optimizer):
-    1B   ≈ 6 GB     1.5B ≈ 9 GB    ← both fit; ≥3B → use LoRA instead
-
-═══════════════════════════════════════════════════════════════════
-PATH TO HIGH EXACT MATCH  (target: 90%)
-═══════════════════════════════════════════════════════════════════
-1. Train on the FULL 52k dataset  ← the single biggest factor
-   (MAX_TRAIN_EXAMPLES = None — already the default below)
-2. LoRA, NO quantization, r=64 / alpha=128, bf16 base
-3. Evaluate on the full 10k test set (MAX_TEST_SAMPLES = None)
-
-Realistic expectations:
-    5k examples, 1B model        → ~40–55% EM
-    full 52k, 1B/1.5B model      → ~65–75% EM
-    full 52k, Qwen2.5-3B (max)   → the best shot at ~80–90% EM
-
->>> Project constraint: models must be ≤3B, so Qwen2.5-3B-Instruct is the
-    ceiling. If 3B still falls short of 90%, the remaining levers are: more
-    epochs, higher LoRA rank (r=128), and cleaning/augmenting the training
-    data — not a bigger model.
-"""
-
-# ═══════════════════════════════════════════════════════════════════════════
-# IMPORTS
-# ═══════════════════════════════════════════════════════════════════════════
 
 import gc
 import importlib
@@ -129,21 +53,15 @@ try:
 except Exception:
     pass
 
-# ═══════════════════════════════════════════════════════════════════════════
-# PATHS
-# ═══════════════════════════════════════════════════════════════════════════
-
 DATA_DIR    = "./data"
 OUTPUTS_DIR = "./outputs"
 RESULTS_DIR = "./results"
+
 
 os.makedirs(DATA_DIR,    exist_ok=True)
 os.makedirs(OUTPUTS_DIR, exist_ok=True)
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
-# ═══════════════════════════════════════════════════════════════════════════
-# DEVICE DETECTION  (Intel Arc XPU  →  NVIDIA CUDA  →  CPU)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def _detect_device() -> str:
     """Pick the best available backend."""
@@ -220,9 +138,6 @@ def training_precision():
 # extra optimizer-state memory is negligible).
 ADAMW_OPTIM = "paged_adamw_8bit" if DEVICE == "cuda" else "adamw_torch"
 
-# ═══════════════════════════════════════════════════════════════════════════
-# CONFIGURATION  ← edit this section to change what runs
-# ═══════════════════════════════════════════════════════════════════════════
 
 # ── Experiments ─────────────────────────────────────────────────────────────
 # (exp_id,  hf_model_id,                          ft_type)
@@ -335,7 +250,7 @@ def full_batch_for(model_name: str) -> tuple:
     grad_ac = max(1, FULL_GLOBAL_BATCH // bs)
     return bs, grad_ac, eval_bs
 
-# ── Inference / Evaluation ────────────────────────────────────────────────
+# ── Inference / Evaluation
 EVAL_BATCH_SIZE = 16   # 24 GB Arc handles beam-search inference at bs=16 comfortably
 MAX_NEW_TOKENS  = 256
 
@@ -345,9 +260,9 @@ LORA_TARGET_MODULES = [
     "gate_proj", "up_proj", "down_proj",              # MLP / FFN
 ]
 
-# ═══════════════════════════════════════════════════════════════════════════
+
 # DATA FILE CHECK
-# ═══════════════════════════════════════════════════════════════════════════
+
 
 def ensure_data_files(required: list) -> None:
     missing_req = [f for f in required
@@ -363,9 +278,7 @@ def ensure_data_files(required: list) -> None:
         )
     print("All required data files found.")
 
-# ═══════════════════════════════════════════════════════════════════════════
-# DATA UTILITIES
-# ═══════════════════════════════════════════════════════════════════════════
+
 
 SYSTEM_PROMPT = (
     "You are an Excel formula expert. Given an Excel table and a natural language "
@@ -561,9 +474,7 @@ def get_completion_collator(model_name: str, tokenizer):
           f"{len(response_ids)} tokens)")
     return CompletionOnlyCollator(response_ids, tokenizer)
 
-# ═══════════════════════════════════════════════════════════════════════════
 # EVALUATION UTILITIES
-# ═══════════════════════════════════════════════════════════════════════════
 
 def extract_functions(f: str) -> list:
     return re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?=\s*\()", f.upper())
@@ -753,9 +664,7 @@ def run_evaluation(
     print(f"Saved → {output_dir}/")
     return results
 
-# ═══════════════════════════════════════════════════════════════════════════
 # MODEL LOADING
-# ═══════════════════════════════════════════════════════════════════════════
 
 def _load_causal_lm(model_name: str, **kwargs):
     """
@@ -837,9 +746,7 @@ def build_lora_config(model, r: int, alpha: int, dropout: float) -> LoraConfig:
         target_modules=targets, bias="none",
     )
 
-# ═══════════════════════════════════════════════════════════════════════════
 # TRAINING UTILITIES
-# ═══════════════════════════════════════════════════════════════════════════
 
 class ClearCacheCallback(TrainerCallback):
     def on_evaluate(self, args, state, control, **kwargs):
@@ -926,9 +833,7 @@ def train_stage(model, tokenizer, train_ds, valid_ds, cfg: SFTConfig,
     trainer.train(resume_from_checkpoint=resume_from)
     return trainer
 
-# ═══════════════════════════════════════════════════════════════════════════
 # SINGLE EXPERIMENT  (train + save + evaluate)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
     device_empty_cache()
@@ -956,13 +861,13 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
         r.update({"model_name": model_name, "ft_type": ft_type, "exp_id": exp_id})
         return r
 
-    # ── Tokenizer ─────────────────────────────────────────────────────────
+    #Tokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    # ── Load training data ────────────────────────────────────────────────
+    #Load training data
     print("\nLoading data …")
     train_ex = load_split(
         os.path.join(DATA_DIR, "train.json"), max_examples=MAX_TRAIN_EXAMPLES
@@ -980,7 +885,7 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
     completion_collator = get_completion_collator(model_name, tokenizer)
 
     if not os.path.exists(train_cfg_path):
-        # ── Model + hyperparameters per ft_type ──────────────────────────
+        #Model + hyperparameters per ft_type
         print(f"\nLoading model [{ft_type.upper()}] …")
 
         if ft_type == "lora":
@@ -1023,7 +928,7 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
         trainer = train_stage(model, tokenizer, train_ds, valid_ds, s2_cfg,
                                data_collator=completion_collator)
 
-        # ── Save ──────────────────────────────────────────────────────────
+        #Save
         print(f"\nSaving → {out_dir} …")
         trainer.save_model(out_dir)
         tokenizer.save_pretrained(out_dir)
@@ -1036,14 +941,14 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
             }, f, indent=2)
         del trainer; device_empty_cache(); gc.collect()
 
-    # ── Load test data ─────────────────────────────────────────────────────
+    #Load test data 
     print("\nLoading test split …")
     test_ex = load_split(
         os.path.join(DATA_DIR, "test.json"), max_examples=MAX_TEST_SAMPLES
     )
     print(f"  Test examples : {len(test_ex):,}")
 
-    # ── Reload merged model for inference ─────────────────────────────────
+    #Reload merged model for inference
     print("Loading model for inference …")
     if ft_type == "lora":
         base      = AutoModelForCausalLM.from_pretrained(
@@ -1073,9 +978,7 @@ def run_experiment(exp_id: str, model_name: str, ft_type: str) -> dict:
     del inf_model; device_empty_cache(); gc.collect()
     return results
 
-# ═══════════════════════════════════════════════════════════════════════════
 # COMPARISON TABLE
-# ═══════════════════════════════════════════════════════════════════════════
 
 def render_comparison_table(all_results: dict) -> str:
     import datetime
@@ -1152,9 +1055,7 @@ def save_comparison_report(all_results: dict) -> str:
         f.write(render_comparison_table(all_results))
     return report_path
 
-# ═══════════════════════════════════════════════════════════════════════════
 # MAIN
-# ═══════════════════════════════════════════════════════════════════════════
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
